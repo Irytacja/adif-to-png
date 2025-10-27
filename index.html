@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mapa łączności krótkofalarskich</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  body { margin:0; background:#111; color:#ddd; font-family:sans-serif; }
+  #map { height:100vh; width:100%; }
+  .panel {
+    position:absolute; top:10px; left:10px; z-index:1100;
+    background:rgba(20,20,20,0.95); padding:10px; border-radius:8px;
+    box-shadow:0 0 8px rgba(0,0,0,0.5);
+  }
+  .legend {
+    position:absolute; bottom:10px; left:10px; z-index:1100;
+    background:rgba(20,20,20,0.95); padding:8px; border-radius:8px;
+    font-size:13px; line-height:1.6em; box-shadow:0 0 6px rgba(0,0,0,0.5);
+  }
+  .legend div {
+    display:flex; align-items:center; justify-content:space-between;
+    margin:2px 0;
+  }
+  .legend input[type=color] {
+    border:none; width:20px; height:20px; background:none; padding:0; cursor:pointer;
+  }
+  .instructions {
+    position:absolute; bottom:10px; right:10px; z-index:1100;
+    background:rgba(20,20,20,0.9); padding:10px; border-radius:8px;
+    font-size:12px; line-height:1.4em; max-width:240px;
+    box-shadow:0 0 6px rgba(0,0,0,0.5);
+  }
+  input { margin:4px 0; width:150px; }
+  button {
+    display:block; margin-top:8px; width:100%;
+    background:#333; color:#ddd; border:none; padding:6px; border-radius:4px;
+    cursor:pointer; transition:background .2s;
+  }
+  button:hover { background:#444; }
+</style>
+</head>
+<body>
+
+<div class="panel">
+  <label id="myGridLabel">Twój lokator (Grid Square):</label>
+  <input type="text" id="myGrid" placeholder="np. JO94ii" />
+  <label>Plik ADIF:</label>
+  <input type="file" id="adifFile" accept=".adi,.adif" />
+  <button id="exportBtn">Zapisz mapę jako PNG</button>
+</div>
+
+<div id="map"></div>
+<div class="legend" id="legend"></div>
+
+<!-- 📘 instrukcja w prawym dolnym rogu -->
+<div class="instructions">
+  <b>Instrukcja obsługi:</b><br>
+  • Wczytaj plik <code>.ADI</code> z logiem krótkofalarskim.<br>
+  • Lokator <b>MY_GRIDSQUARE</b> zostanie wykryty automatycznie.<br>
+  • Linie pokazują łączności z Twojej lokalizacji.<br>
+  • Kolory oznaczają pasma – możesz je zmieniać klikając w kwadraty w legendzie.<br>
+  • Kliknij „Zapisz mapę jako PNG”, by zapisać widok do pliku.<br>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+
+<script>
+// --- ADIF parser ---
+function parseADIF(text) {
+  const records = [];
+  const qsos = text.split(/<EOR>/i);
+  for (const qso of qsos) {
+    const rec = {};
+    const re = /<([^:>]+)(?::\d+)?>([^<]*)/gi;
+    let m;
+    while ((m = re.exec(qso)) !== null) {
+      rec[m[1].toLowerCase()] = m[2].trim();
+    }
+    if (Object.keys(rec).length > 0) records.push(rec);
+  }
+  return records;
+}
+
+// --- konwersja Maidenhead -> współrzędne ---
+function maidenheadToLatLon(locator) {
+  if (!locator || locator.length < 4) return null;
+  locator = locator.trim().toUpperCase();
+  const A = 'A'.charCodeAt(0);
+  let lon = (locator.charCodeAt(0) - A) * 20 - 180;
+  let lat = (locator.charCodeAt(1) - A) * 10 - 90;
+  lon += parseInt(locator[2]) * 2;
+  lat += parseInt(locator[3]);
+  if (locator.length >= 6) {
+    lon += (locator.charCodeAt(4) - A) / 12 + 1/24;
+    lat += (locator.charCodeAt(5) - A) / 24 + 1/48;
+  } else {
+    lon += 1;
+    lat += 0.5;
+  }
+  return [lat, lon];
+}
+
+// --- łuk great-circle ---
+function greatCircle(lat1, lon1, lat2, lon2, segments = 40) {
+  const toRad = x => x * Math.PI / 180;
+  const toDeg = x => x * 180 / Math.PI;
+  lat1 = toRad(lat1); lon1 = toRad(lon1);
+  lat2 = toRad(lat2); lon2 = toRad(lon2);
+  const d = 2 * Math.asin(Math.sqrt(
+    Math.sin((lat2 - lat1) / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin((lon2 - lon1) / 2) ** 2
+  ));
+  const pts = [];
+  for (let i = 0; i <= segments; i++) {
+    const f = i / segments;
+    const A = Math.sin((1 - f) * d) / Math.sin(d);
+    const B = Math.sin(f * d) / Math.sin(d);
+    const x = A * Math.cos(lat1) * Math.cos(lon1) + B * Math.cos(lat2) * Math.cos(lon2);
+    const y = A * Math.cos(lat1) * Math.sin(lon1) + B * Math.cos(lat2) * Math.sin(lon2);
+    const z = A * Math.sin(lat1) + B * Math.sin(lat2);
+    const lat = toDeg(Math.atan2(z, Math.sqrt(x * x + y * y)));
+    const lon = toDeg(Math.atan2(y, x));
+    pts.push([lat, lon]);
+  }
+  return pts;
+}
+
+// --- mapa ---
+const map = L.map('map').setView([20, 0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '', maxZoom: 7
+}).addTo(map);
+
+let homeMarker = null;
+let home = null;
+let drawnQSOs = [];
+let parsedRecords = [];
+
+// --- kolory pasm ---
+const defaultBandColors = {
+  '160m': '#7c4343','80m': '#8c5a3c','60m': '#b77c4f','40m': '#c0a64a',
+  '30m': '#a0b55a','20m': '#6fa063','17m': '#4c9d7b','15m': '#4b92a1',
+  '12m': '#5877b5','10m': '#696bbf','6m': '#856db8','2m': '#a566b0',
+  '70cm': '#ba6e9e','23cm': '#bb8ca1','unknown': '#888'
+};
+const bandColors = JSON.parse(localStorage.getItem('bandColors')) || {...defaultBandColors};
+
+// --- legenda ---
+const legendDiv = document.getElementById('legend');
+function createLegend() {
+  legendDiv.innerHTML = '';
+  for (const [band, color] of Object.entries(bandColors)) {
+    const row = document.createElement('div');
+    const label = document.createElement('span');
+    label.textContent = band;
+    const picker = document.createElement('input');
+    picker.type = 'color';
+    picker.value = color;
+    picker.dataset.band = band;
+    picker.addEventListener('input', e => {
+      const b = e.target.dataset.band;
+      bandColors[b] = e.target.value;
+      localStorage.setItem('bandColors', JSON.stringify(bandColors));
+      updateColors(b);
+    });
+    row.appendChild(label);
+    row.appendChild(picker);
+    legendDiv.appendChild(row);
+  }
+}
+createLegend();
+
+// --- aktualizacja kolorów ---
+function updateColors(band) {
+  for (const obj of drawnQSOs) {
+    if (obj.band === band) {
+      obj.line.setStyle({color: bandColors[band]});
+      obj.marker.setStyle({color: bandColors[band]});
+    }
+  }
+}
+
+// --- eksport PNG ---
+document.getElementById('exportBtn').addEventListener('click', () => {
+  html2canvas(document.querySelector("#map"), {
+    useCORS: true,
+    backgroundColor: "#111"
+  }).then(canvas => {
+    const link = document.createElement('a');
+    link.download = 'map.png';
+    link.href = canvas.toDataURL();
+    link.click();
+  });
+});
+
+// --- wczytywanie ADIF ---
+document.getElementById('adifFile').addEventListener('change', async e => {
+  const text = await e.target.files[0].text();
+  parsedRecords = parseADIF(text);
+
+  // szukamy MY_GRIDSQUARE
+  const myGrid = parsedRecords.find(r => r['my_gridsquare']);
+  let grid = myGrid ? myGrid['my_gridsquare'] : null;
+
+  if (!grid) {
+    grid = document.getElementById('myGrid').value.trim();
+    if (!grid) return alert("Nie znaleziono MY_GRIDSQUARE w ADIF – podaj ręcznie swój lokator.");
+  } else {
+    document.getElementById('myGrid').value = grid;
+    document.getElementById('myGridLabel').textContent = `MY_GRIDSQUARE: ${grid}`;
+    document.getElementById('myGrid').style.display = 'none';
+  }
+
+  const homeLatLon = maidenheadToLatLon(grid);
+  if (!homeLatLon) return alert("Nieprawidłowy lokator");
+  home = { lat: homeLatLon[0], lon: homeLatLon[1] };
+
+  if (homeMarker) map.removeLayer(homeMarker);
+  homeMarker = L.circleMarker(home, { radius: 8, color: '#e74c3c' })
+    .addTo(map)
+    .bindPopup(`Twoja lokalizacja: ${grid}`)
+    .openPopup();
+
+  map.setView(home, 3);
+  drawQSOs(parsedRecords);
+});
+
+function drawQSOs(records) {
+  drawnQSOs.forEach(o => { map.removeLayer(o.line); map.removeLayer(o.marker); });
+  drawnQSOs = [];
+
+  for (const qso of records) {
+    const g = qso['gridsquare'];
+    if (!g) continue;
+    const dx = maidenheadToLatLon(g);
+    if (!dx) continue;
+    const band = (qso['band'] || 'unknown').toLowerCase();
+    const color = bandColors[band] || bandColors['unknown'];
+
+    const arcPoints = greatCircle(home.lat, home.lon, dx[0], dx[1]);
+    const line = L.polyline(arcPoints, { color, weight: 1.5, opacity: 0.7 }).addTo(map);
+    const marker = L.circleMarker(dx, { radius: 3, color, opacity: 0.9 })
+      .addTo(map)
+      .bindPopup(`${qso.call || 'nieznany'} (${g})<br>${band.toUpperCase()}`);
+    drawnQSOs.push({line, marker, band});
+  }
+}
+</script>
+</body>
+</html>
